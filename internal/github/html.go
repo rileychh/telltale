@@ -35,9 +35,7 @@ var (
 	// Tags Telegram renders in a rich message. Anything else is escaped so it
 	// survives as literal text: Telegram silently discards unknown tags, which
 	// would eat prose like "returns List<String>" down to "returns List".
-	// Structural tags Telegram ignores (thead, br) are listed too — having them
-	// dropped is better than showing them escaped.
-	reSupportedTag = regexp.MustCompile(`(?i)^</?(?:a|b|strong|i|em|u|ins|s|strike|del|code|mark|sub|sup|h[1-6]|p|pre|footer|hr|br|ul|ol|li|input|blockquote|aside|cite|img|video|audio|figure|figcaption|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|tg-spoiler|tg-reference|tg-emoji|tg-time|tg-math|tg-math-block|tg-map|tg-collage|tg-slideshow)(?:\s[^>]*)?/?>`)
+	reSupportedTag = regexp.MustCompile(`(?i)^<(/?)(a|b|strong|i|em|u|ins|s|strike|del|code|mark|sub|sup|h[1-6]|p|pre|footer|hr|br|ul|ol|li|input|blockquote|aside|cite|img|video|audio|figure|figcaption|table|thead|tbody|tfoot|tr|td|th|caption|details|summary|tg-spoiler|tg-reference|tg-emoji|tg-time|tg-math|tg-math-block|tg-map|tg-collage|tg-slideshow)(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?/?>`)
 
 	// Block-level HTML inside which Telegram does not parse Markdown, so an
 	// image demoted to a link must be written as an HTML anchor rather than
@@ -61,11 +59,7 @@ var alertLabels = map[string]string{
 	"caution":   "🛑 **Caution**",
 }
 
-// prepareMarkdown adapts GitHub-flavored Markdown for Telegram's rich message
-// Markdown, which accepts GFM largely as-is. Only two things need rewriting:
-// GitHub autolinks, which depend on repo context Telegram doesn't have, and
-// images, which Telegram renders as media only when they stand alone as their
-// own block.
+// prepareMarkdown adapts GitHub-flavored Markdown for Telegram's rich messages.
 func prepareMarkdown(md, repo string) string {
 	// Strip zero-width space HTML entities (used by Renovate to suppress @mentions)
 	s := strings.ReplaceAll(md, "&#8203;", "")
@@ -83,7 +77,7 @@ func prepareMarkdown(md, repo string) string {
 	s = protect(reInline, s)
 
 	s = reHTMLComment.ReplaceAllString(s, "")
-	s = escapeUnsupportedTags(s)
+	s = normalizeRichHTML(s)
 
 	s = rewriteAlerts(s)
 	s = rewriteImages(s)
@@ -276,24 +270,77 @@ func imageLink(alt, url string) string {
 	return fmt.Sprintf("[%s](%s)", alt, url)
 }
 
-// escapeUnsupportedTags escapes every "<" that doesn't begin a tag Telegram
-// supports. Telegram drops unknown tags along with nothing else, so an
-// unescaped "<T>" or "<String>" in prose disappears from the message entirely.
-func escapeUnsupportedTags(s string) string {
+// normalizeRichHTML escapes unsupported tags and makes optional table end
+// tags explicit. Browsers infer them, but Telegram can otherwise merge
+// successive cells and rows into a single cell.
+func normalizeRichHTML(s string) string {
 	var b strings.Builder
+	var tableTags []string
+	closeTags := func(n int) {
+		for len(tableTags) > n {
+			b.WriteString("</")
+			b.WriteString(tableTags[len(tableTags)-1])
+			b.WriteByte('>')
+			tableTags = tableTags[:len(tableTags)-1]
+		}
+	}
+
 	for i := 0; i < len(s); i++ {
 		if s[i] != '<' {
 			b.WriteByte(s[i])
 			continue
 		}
-		if loc := reSupportedTag.FindStringIndex(s[i:]); loc != nil {
-			b.WriteString(s[i : i+loc[1]])
-			i += loc[1] - 1
+		loc := reSupportedTag.FindStringSubmatchIndex(s[i:])
+		if loc == nil {
+			b.WriteString("&lt;")
 			continue
 		}
-		b.WriteString("&lt;")
+
+		name := strings.ToLower(s[i+loc[4] : i+loc[5]])
+		level := tableTagLevel(name)
+		switch {
+		case level < 0:
+		case loc[2] != loc[3]: // end tag
+			for j := len(tableTags) - 1; j >= 0; j-- {
+				if tableTags[j] == name {
+					closeTags(j + 1)
+					tableTags = tableTags[:j]
+					break
+				}
+				if tableTags[j] == "table" {
+					break
+				}
+			}
+		case name == "table":
+			tableTags = append(tableTags, name)
+		case len(tableTags) > 0:
+			j := len(tableTags)
+			for j > 0 && tableTagLevel(tableTags[j-1]) >= level {
+				j--
+			}
+			closeTags(j)
+			tableTags = append(tableTags, name)
+		}
+
+		b.WriteString(s[i : i+loc[1]])
+		i += loc[1] - 1
 	}
 	return b.String()
+}
+
+func tableTagLevel(name string) int {
+	switch name {
+	case "table":
+		return 0
+	case "thead", "tbody", "tfoot", "caption":
+		return 1
+	case "tr":
+		return 2
+	case "td", "th":
+		return 3
+	default:
+		return -1
+	}
 }
 
 // imageAnchor is imageLink for contexts where Markdown isn't parsed.
